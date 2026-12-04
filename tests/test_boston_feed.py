@@ -523,6 +523,25 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 
+class TestBudgetFilter(unittest.TestCase):
+    """Retitled months aren't pre-filtered by price, so we cap them at $10."""
+
+    def test_costs_at_or_under_the_limit_are_kept(self):
+        for cost in ["Free", "$10", "$5", "$0+", "$0-25", "$2",
+                     "Free admission; pay as you go"]:
+            self.assertTrue(bf.within_budget(cost), cost)
+
+    def test_costs_over_the_limit_or_unknown_are_dropped(self):
+        for cost in ["$15", "$73+", "$25-45", "$16.80", "$180", "Varies", ""]:
+            self.assertFalse(bf.within_budget(cost), cost)
+
+    def test_only_retitled_lists_need_filtering(self):
+        self.assertTrue(bf.is_budget_list(
+            "https://x/events/59-things-to-do-in-boston-for-10-or-less-november-2026"))
+        self.assertFalse(bf.is_budget_list(
+            "https://x/events/105-magical-things-to-do-in-boston-december-2026"))
+
+
 class TestTransientFailureHandling(unittest.TestCase):
     """A single 403 used to fail the whole morning: it skipped retry, fell
     into a 100-request slug scan, and that scan then looked like abuse."""
@@ -590,6 +609,49 @@ class TestTransientFailureHandling(unittest.TestCase):
             bf.find_monthly_post(date(2026, 9, 28))
         self.assertIn("refusing requests", str(caught.exception))
         self.assertNotIn("published it yet", str(caught.exception))
+
+    def test_a_500_during_the_scan_is_a_miss_not_a_block(self):
+        """The site answers 500 for pages that don't exist. Since December
+        2026 that made every scan report 'refusing requests' after 5 probes."""
+        self.fake([500])
+        self.assertFalse(bf.url_ok("https://example.com/x"))
+        self.calls.clear()
+        self.fake([404])  # no sitemap, then every scan probe misses
+        with self.assertRaises(SystemExit) as caught:
+            bf.find_monthly_post(date(2026, 12, 3))
+        self.assertIn("published it yet", str(caught.exception))
+        self.assertGreater(len(self.calls), 20, "scan must not stop at the first 500s")
+
+    def test_sitemap_falls_back_to_a_retitled_monthly_list(self):
+        site = bf.SITE
+        self.fake([
+            f"<loc>{site}/events/92-things-to-do-in-boston-this-weekend--11</loc>"
+            f"<loc>{site}/events/59-things-to-do-in-boston-for-10-or-less-november-2026</loc>"
+            f"<loc>{site}/events/105-magical-things-to-do-in-boston-december-2026</loc>"
+        ])
+        url, title = bf.find_monthly_post(date(2026, 12, 3))
+        self.assertEqual(url, f"{site}/events/105-magical-things-to-do-in-boston-december-2026")
+        self.assertEqual(title, "105 magical things to do in Boston: December 2026")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_sitemap_prefers_the_10_or_less_list_when_both_exist(self):
+        site = bf.SITE
+        self.fake([
+            f"<loc>{site}/events/105-magical-things-to-do-in-boston-december-2026</loc>"
+            f"<loc>{site}/events/99-things-to-do-in-boston-for-10-or-less-december-2026</loc>"
+        ])
+        url, _ = bf.find_monthly_post(date(2026, 12, 3))
+        self.assertTrue(url.endswith("99-things-to-do-in-boston-for-10-or-less-december-2026"))
+
+    def test_slug_title_handles_both_list_names(self):
+        self.assertEqual(
+            bf.slug_title("x/102-things-to-do-in-boston-for-10-or-less-september-2026"),
+            "102 things to do in Boston for $10 or less: September 2026",
+        )
+        self.assertEqual(
+            bf.slug_title("x/105-things-to-do-in-boston-december-2026"),
+            "105 things to do in Boston: December 2026",
+        )
 
     def test_a_blocked_scan_stops_early_instead_of_hammering(self):
         self.fake([403])

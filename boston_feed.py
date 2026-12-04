@@ -31,6 +31,11 @@ SITEMAP = f"{SITE}/sitemap.xml"
 # The leading count changes monthly (108, 100, 106, 102...) and is optional
 # here, so a change to that prefix doesn't break sitemap discovery.
 SLUG_RE = r"[a-z0-9-]*?things-to-do-in-boston-for-10-or-less-{month}-{year}"
+# Some months the list is retitled -- December 2026 is
+# "105-magical-things-to-do-in-boston-december-2026", with no "$10 or less" --
+# so fall back to any numbered monthly list for the month. Anchored at both
+# ends so weekend lists and neighborhood guides don't match.
+FALLBACK_SLUG_RE = r"\d+-[a-z0-9-]*?things-to-do-in-boston-{month}-{year}(?=[<\"\s])"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) boston-events-feed/1.0"
 EASTERN = ZoneInfo("America/New_York")
 
@@ -43,6 +48,7 @@ WEEKDAYS = {
 # Statuses worth trying again: rate limiting, WAF blips and server errors.
 # A real 404 is not retried -- that means the page genuinely is not there.
 RETRY_STATUSES = {403, 408, 425, 429, 500, 502, 503, 504}
+BLOCK_STATUSES = {403, 429}
 FETCH_ATTEMPTS = 3
 SCAN_POLITENESS_SECONDS = 0.4
 
@@ -85,7 +91,10 @@ def url_ok(url: str) -> bool:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.status == 200
     except urllib.error.HTTPError as exc:
-        if exc.code in RETRY_STATUSES:
+        # Only 403/429 mean "refused". The site answers 500 (not 404) for a
+        # page that doesn't exist, so a 500 during the scan is just a miss --
+        # treating it as a block aborted every scan after five probes.
+        if exc.code in BLOCK_STATUSES:
             raise Blocked(f"HTTP {exc.code}") from exc
         return False
     except (urllib.error.URLError, OSError):
@@ -116,6 +125,11 @@ def find_monthly_post(today: date) -> tuple[str, str]:
         sitemap = fetch(SITEMAP, timeout=60)
         match = re.search(rf"{SITE}/events/{pattern}", sitemap)
         if match:
+            return match.group(0), slug_title(match.group(0))
+        fallback = FALLBACK_SLUG_RE.format(month=month, year=year)
+        match = re.search(rf"{SITE}/events/{fallback}", sitemap)
+        if match:
+            log(f"note: no '$10 or less' post for {month} {year}; using {match.group(0)}")
             return match.group(0), slug_title(match.group(0))
         log(f"note: no {month} {year} post in sitemap, falling back to slug scan")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
@@ -152,10 +166,15 @@ def find_monthly_post(today: date) -> tuple[str, str]:
 def slug_title(url: str) -> str:
     slug = url.rsplit("/", 1)[-1]
     match = re.match(r"(\d+)-things-to-do-in-boston-for-10-or-less-([a-z]+)-(\d{4})", slug)
-    if not match:
-        return "things to do in Boston for $10 or less"
-    count, month, year = match.groups()
-    return f"{count} things to do in Boston for $10 or less: {month.capitalize()} {year}"
+    if match:
+        count, month, year = match.groups()
+        return f"{count} things to do in Boston for $10 or less: {month.capitalize()} {year}"
+    match = re.match(r"(\d+)-([a-z0-9-]*?)-?things-to-do-in-boston-([a-z]+)-(\d{4})$", slug)
+    if match:
+        count, adjective, month, year = match.groups()
+        words = " ".join(w for w in [count, adjective.replace("-", " ")] if w)
+        return f"{words} things to do in Boston: {month.capitalize()} {year}"
+    return "things to do in Boston for $10 or less"
 
 
 # --------------------------------------------------------------------------
@@ -306,6 +325,27 @@ def normalize_cost(cost: str) -> str:
     if not cleaned:
         return ""
     return "Free" if cleaned.lower() in {"free", "$free", "free!", "$0"} else cleaned
+
+
+BUDGET_LIMIT = 10
+
+
+def is_budget_list(url: str) -> bool:
+    """True for the usual "$10 or less" post, which is pre-filtered by price."""
+    return "for-10-or-less" in url
+
+
+def within_budget(cost: str, limit: float = BUDGET_LIMIT) -> bool:
+    """Does this cost string allow getting in for `limit` dollars or less?
+
+    Uses the lowest price mentioned, so "$0-25" and "$5+" count but "$25-45"
+    and "$73+" don't. Anything without a free mention or a price ("Varies")
+    is dropped -- it can't be shown to be cheap.
+    """
+    if "free" in cost.lower():
+        return True
+    prices = [float(p) for p in re.findall(r"\$\s*(\d+(?:\.\d+)?)", cost)]
+    return bool(prices) and min(prices) <= limit
 
 
 def digest_headline(events: list[Event], today: date) -> str:
@@ -568,6 +608,12 @@ def main() -> int:
     page = fetch(source_url)
     events = parse_post(page, today.month, today.year)
     log(f"parsed {len(events)} events")
+
+    if not is_budget_list(source_url):
+        # Retitled months (e.g. December's "magical things to do") aren't
+        # limited to cheap events, so apply the $10 cap ourselves.
+        events = [e for e in events if within_budget(e.cost)]
+        log(f"not a '$10 or less' list; kept {len(events)} events at ${BUDGET_LIMIT} or less")
 
     undated = [e for e in events if not e.dates]
     if undated:
